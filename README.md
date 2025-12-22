@@ -1,19 +1,68 @@
 # mender-status
 
-A pure-Go tool to read Mender update status directly from the LMDB database.
+A pure-Go library and CLI tool to read Mender update status directly from the LMDB database.
 
-This tool provides read-only access to Mender's internal state, including the `standalone-state` key which is not exposed via `mender-update show-*` commands. This is useful for monitoring update progress without side effects.
+This provides read-only access to Mender's internal state, including the `standalone-state` key which is not exposed via `mender-update show-*` commands.
 
 ## Features
 
 - Pure Go implementation - no CGO, no external dependencies
 - Reads LMDB database directly using proper B+tree traversal
 - Correctly handles LMDB's MVCC to read current (not stale) data
-- Shows committed artifact name
-- Detects update in progress and shows state details
-- Provides recommended actions based on current state
+- Reusable library for other services
+- CLI tool for manual inspection
 
-## Building
+## Library Usage
+
+### High-level API (mender package)
+
+```go
+import "github.com/librescoot/librescoot-mender-status/mender"
+
+// Create a reader
+reader, err := mender.NewReaderDefault()
+// or: reader, err := mender.NewReader("/custom/path/mender-store")
+
+// Read full status
+status, err := reader.ReadStatus()
+if status.UpdateInProgress {
+    fmt.Printf("Installing: %s\n", status.State.ArtifactName)
+    fmt.Printf("State: %s\n", status.State.InState)
+
+    if status.NeedsCommit() {
+        // Update is waiting for commit after reboot
+    }
+}
+
+// Or use individual methods
+if reader.IsUpdateInProgress() {
+    state, _ := reader.GetStandaloneState()
+    // ...
+}
+
+artifactName, _ := reader.GetArtifactName()
+provides, _ := reader.GetProvides()
+```
+
+### Low-level API (lmdb package)
+
+```go
+import "github.com/librescoot/librescoot-mender-status/lmdb"
+
+db, err := lmdb.Open("/data/mender/mender-store")
+if err != nil {
+    // handle error
+}
+
+// Read any key from the database
+value, err := db.Get("standalone-state")
+value, err := db.Get("artifact-name")
+value, err := db.Get("artifact-provides")
+```
+
+## CLI Tool
+
+### Building
 
 ```bash
 # Build for ARM (default, for MDB/DBC)
@@ -23,7 +72,7 @@ make build
 make build-host
 ```
 
-## Usage
+### Usage
 
 ```bash
 # Default path: /data/mender/mender-store
@@ -31,9 +80,12 @@ mender-status
 
 # Custom path
 mender-status /path/to/mender-store
+
+# Version
+mender-status --version
 ```
 
-## Example Output
+### Example Output
 
 When idle:
 ```
