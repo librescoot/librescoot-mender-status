@@ -2,6 +2,8 @@
 
 A pure-Go library and CLI tool to read Mender update status directly from the LMDB database.
 
+Part of the [Librescoot](https://librescoot.org/) open-source platform.
+
 This provides read-only access to Mender's internal state, including the `standalone-state` key which is not exposed via `mender-update show-*` commands.
 
 ## Features
@@ -126,4 +128,11 @@ Committed artifact: release-nightly-20251211T024757
 
 ## License
 
-AGPL-3.0-or-later
+This project is dual-licensed. The source code is available under the
+[GNU Affero General Public License v3.0][agpl-3.0].
+The maintainers reserve the right to grant separate licenses for commercial distribution; please contact the maintainers to discuss commercial licensing.
+
+[![AGPL v3][agpl-image]][agpl-3.0]
+
+[agpl-3.0]: https://www.gnu.org/licenses/agpl-3.0.en.html
+[agpl-image]: https://www.gnu.org/graphics/agplv3-88x31.png
