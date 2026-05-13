@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Copyright (C) 2025 LibreScoot Contributors
+// Copyright (C) 2025 Librescoot Contributors
 
 // Package lmdb provides a minimal read-only LMDB database reader.
 // This is a pure-Go implementation that reads LMDB files directly
