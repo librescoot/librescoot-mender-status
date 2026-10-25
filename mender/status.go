@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later OR CC-BY-NC-SA-4.0
 // Copyright (C) 2025 Librescoot Contributors
 
 // Package mender provides read-only access to Mender update status.
