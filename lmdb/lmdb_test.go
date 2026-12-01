@@ -4,7 +4,10 @@
 package lmdb
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"os"
 	"testing"
 )
 
@@ -38,8 +41,75 @@ func TestGetFixture(t *testing.T) {
 	}
 
 	for _, k := range []string{"", "a", "key-", "key-0250x", "key-9999", "zzz"} {
-		if _, err := db.Get(k); err == nil {
-			t.Errorf("Get(%q) succeeded, want error", k)
+		if _, err := db.Get(k); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Get(%q) = %v, want ErrNotFound", k, err)
 		}
+	}
+}
+
+func TestGetCorrupt(t *testing.T) {
+	orig, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := newDB(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := int(db.root) * pageSize
+	ptr := func(d []byte, page, i int) int {
+		return int(binary.LittleEndian.Uint16(d[page+pageHeaderSize+i*2:]))
+	}
+	// "artifact-name" is the lowest key, so it lives under branch node 0.
+	firstLeaf := func(d []byte) int {
+		return int(binary.LittleEndian.Uint32(d[root+ptr(d, root, 0):])) * pageSize
+	}
+
+	tests := map[string]func([]byte) []byte{
+		"pb_lower past page end": func(d []byte) []byte {
+			binary.LittleEndian.PutUint16(d[root+8:], 0xffff)
+			return d
+		},
+		"branch node offset past page end": func(d []byte) []byte {
+			binary.LittleEndian.PutUint16(d[root+pageHeaderSize:], pageSize-4)
+			return d
+		},
+		"branch key overruns page": func(d []byte) []byte {
+			binary.LittleEndian.PutUint16(d[root+ptr(d, root, 1)+6:], 0xffff)
+			return d
+		},
+		"child page beyond file": func(d []byte) []byte {
+			binary.LittleEndian.PutUint32(d[root+ptr(d, root, 0):], 0xfffffff0)
+			return d
+		},
+		"branch cycle": func(d []byte) []byte {
+			binary.LittleEndian.PutUint32(d[root+ptr(d, root, 0):], db.root)
+			return d
+		},
+		"torn page header": func(d []byte) []byte {
+			binary.LittleEndian.PutUint32(d[firstLeaf(d):], 99)
+			return d
+		},
+		"leaf data overruns page": func(d []byte) []byte {
+			leaf := firstLeaf(d)
+			binary.LittleEndian.PutUint16(d[leaf+ptr(d, leaf, 0)+2:], 0xffff)
+			return d
+		},
+		"file truncated inside root": func(d []byte) []byte {
+			return d[:root+100]
+		},
+	}
+
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			d := mutate(append([]byte(nil), orig...))
+			db, err := newDB(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Get("artifact-name"); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("Get = %v, want ErrCorrupt", err)
+			}
+		})
 	}
 }

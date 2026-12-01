@@ -9,17 +9,29 @@ package lmdb
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 )
 
+// The layout constants describe a 32-bit LMDB build, as written on the scooters.
 const (
-	pageSize   = 4096
-	pBranch    = 0x01
-	pLeaf      = 0x02
-	pOverflow  = 0x04
-	pMeta      = 0x08
-	lmdbMagic  = 0xBEEFC0DE
+	pageSize       = 4096
+	pageHeaderSize = 12
+	nodeHeaderSize = 8
+	pBranch        = 0x01
+	pLeaf          = 0x02
+	pOverflow      = 0x04
+	pMeta          = 0x08
+	lmdbMagic      = 0xBEEFC0DE
+	invalidPage    = 0xFFFFFFFF // md_root of an empty database
+	maxDepth       = 32         // LMDB's own cursor stack limit
+)
+
+var (
+	ErrNotFound    = errors.New("key not found")
+	ErrCorrupt     = errors.New("corrupt database")
+	ErrUnsupported = errors.New("unsupported value encoding")
 )
 
 // DB represents an open LMDB database (read-only).
@@ -35,7 +47,10 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read database: %w", err)
 	}
+	return newDB(data)
+}
 
+func newDB(data []byte) (*DB, error) {
 	if len(data) < 2*pageSize {
 		return nil, fmt.Errorf("database file too small")
 	}
@@ -101,21 +116,24 @@ func readMetaPage(data []byte, offset int) (*metaPage, error) {
 	}, nil
 }
 
-// Get retrieves the value for a key from the database.
+// Get retrieves the value for a key from the database. It returns an error
+// wrapping ErrNotFound when the key is absent and ErrCorrupt when the tree
+// cannot be walked.
 func (db *DB) Get(key string) ([]byte, error) {
 	return db.findValue([]byte(key))
 }
 
 func (db *DB) findValue(keyBytes []byte) ([]byte, error) {
+	if db.root == invalidPage {
+		return nil, ErrNotFound
+	}
+
 	pageNum := db.root
-
-	for {
-		if pageNum == 0 || int(pageNum)*pageSize >= len(db.data) {
-			return nil, fmt.Errorf("invalid page number: %d", pageNum)
+	for depth := 0; depth < maxDepth; depth++ {
+		pageData, err := db.page(pageNum)
+		if err != nil {
+			return nil, err
 		}
-
-		pageOffset := int(pageNum) * pageSize
-		pageData := db.data[pageOffset : pageOffset+pageSize]
 
 		// Page header structure:
 		// - mp_pgno: 4 bytes (offset 0)
@@ -124,36 +142,72 @@ func (db *DB) findValue(keyBytes []byte) ([]byte, error) {
 		// - pb_lower: 2 bytes (offset 8)
 		// - pb_upper: 2 bytes (offset 10)
 		flags := binary.LittleEndian.Uint16(pageData[6:8])
-		lower := binary.LittleEndian.Uint16(pageData[8:10])
+		numKeys, err := nodeCount(pageData)
+		if err != nil {
+			return nil, fmt.Errorf("page %d: %w", pageNum, err)
+		}
 
-		if flags&pLeaf != 0 {
-			return db.searchLeafPage(pageData, lower, keyBytes)
-		} else if flags&pBranch != 0 {
-			var err error
-			pageNum, err = db.searchBranchPage(pageData, lower, keyBytes)
+		switch {
+		case flags&pLeaf != 0:
+			return db.searchLeafPage(pageData, numKeys, keyBytes)
+		case flags&pBranch != 0:
+			child, err := searchBranchPage(pageData, numKeys, keyBytes)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("page %d: %w", pageNum, err)
 			}
-		} else {
-			return nil, fmt.Errorf("unexpected page type: 0x%x", flags)
+			pageNum = child
+		default:
+			return nil, fmt.Errorf("%w: page %d has unexpected type 0x%x", ErrCorrupt, pageNum, flags)
 		}
 	}
+
+	return nil, fmt.Errorf("%w: tree deeper than %d levels", ErrCorrupt, maxDepth)
 }
 
-func (db *DB) searchLeafPage(pageData []byte, lower uint16, keyBytes []byte) ([]byte, error) {
-	// Node pointers start at offset 12
-	// pb_lower indicates end of node pointer area
-	numKeys := (int(lower) - 12) / 2
+// page returns the bytes of tree page pageNum. Pages 0 and 1 are meta pages.
+func (db *DB) page(pageNum uint32) ([]byte, error) {
+	offset := uint64(pageNum) * pageSize
+	if pageNum < 2 || offset+pageSize > uint64(len(db.data)) {
+		return nil, fmt.Errorf("%w: page %d out of range", ErrCorrupt, pageNum)
+	}
+	pageData := db.data[offset : offset+pageSize]
+	if got := binary.LittleEndian.Uint32(pageData[0:4]); got != pageNum {
+		return nil, fmt.Errorf("%w: page %d header claims page %d", ErrCorrupt, pageNum, got)
+	}
+	return pageData, nil
+}
 
+// nodeCount derives the number of node pointers from pb_lower.
+func nodeCount(pageData []byte) (int, error) {
+	lower := int(binary.LittleEndian.Uint16(pageData[8:10]))
+	if lower < pageHeaderSize || lower > pageSize {
+		return 0, fmt.Errorf("%w: pb_lower %d out of range", ErrCorrupt, lower)
+	}
+	return (lower - pageHeaderSize) / 2, nil
+}
+
+// node returns node i of a page together with its key, after checking that
+// the node header and key lie inside the page.
+func node(pageData []byte, i int) (nodeData, key []byte, err error) {
+	nodeOffset := int(binary.LittleEndian.Uint16(pageData[pageHeaderSize+i*2:]))
+	if nodeOffset < pageHeaderSize || nodeOffset+nodeHeaderSize > pageSize {
+		return nil, nil, fmt.Errorf("%w: node %d offset %d out of range", ErrCorrupt, i, nodeOffset)
+	}
+	nodeData = pageData[nodeOffset:]
+	keySize := int(binary.LittleEndian.Uint16(nodeData[6:8]))
+	if nodeHeaderSize+keySize > len(nodeData) {
+		return nil, nil, fmt.Errorf("%w: node %d key overruns page", ErrCorrupt, i)
+	}
+	return nodeData, nodeData[nodeHeaderSize : nodeHeaderSize+keySize], nil
+}
+
+func (db *DB) searchLeafPage(pageData []byte, numKeys int, keyBytes []byte) ([]byte, error) {
 	for i := 0; i < numKeys; i++ {
-		nodeOffset := binary.LittleEndian.Uint16(pageData[12+i*2:])
-
-		if int(nodeOffset) >= pageSize || nodeOffset < 12 {
-			continue
+		nodeData, nodeKey, err := node(pageData, i)
+		if err != nil {
+			return nil, err
 		}
-
-		nodeData := pageData[nodeOffset:]
-		if len(nodeData) < 8 {
+		if !bytes.Equal(nodeKey, keyBytes) {
 			continue
 		}
 
@@ -164,55 +218,42 @@ func (db *DB) searchLeafPage(pageData []byte, lower uint16, keyBytes []byte) ([]
 		// - mn_ksize: 2 bytes
 		// - key: ksize bytes
 		// - data: ((mn_hi << 16) | mn_lo) bytes
-		dataLo := binary.LittleEndian.Uint16(nodeData[0:2])
-		dataHi := binary.LittleEndian.Uint16(nodeData[2:4])
-		keySize := binary.LittleEndian.Uint16(nodeData[6:8])
-		dataSize := (uint32(dataHi) << 16) | uint32(dataLo)
-
-		if len(nodeData) < 8+int(keySize)+int(dataSize) {
-			continue
+		dataSize := int(binary.LittleEndian.Uint16(nodeData[0:2])) | int(binary.LittleEndian.Uint16(nodeData[2:4]))<<16
+		nodeFlags := binary.LittleEndian.Uint16(nodeData[4:6])
+		if nodeFlags != 0 {
+			return nil, fmt.Errorf("%w: node flags 0x%x", ErrUnsupported, nodeFlags)
 		}
 
-		nodeKey := nodeData[8 : 8+keySize]
-
-		if bytes.Equal(nodeKey, keyBytes) {
-			value := make([]byte, dataSize)
-			copy(value, nodeData[8+keySize:8+keySize+uint16(dataSize)])
-			return value, nil
+		dataStart := nodeHeaderSize + len(nodeKey)
+		if dataStart+dataSize > len(nodeData) {
+			return nil, fmt.Errorf("%w: node %d data overruns page", ErrCorrupt, i)
 		}
+		value := make([]byte, dataSize)
+		copy(value, nodeData[dataStart:dataStart+dataSize])
+		return value, nil
 	}
 
-	return nil, fmt.Errorf("key not found")
+	return nil, ErrNotFound
 }
 
 // searchBranchPage returns the child of the last node whose key is <= keyBytes.
 // Node 0 has an implicit lowest key and is never compared.
-func (db *DB) searchBranchPage(pageData []byte, lower uint16, keyBytes []byte) (uint32, error) {
-	numKeys := (int(lower) - 12) / 2
+func searchBranchPage(pageData []byte, numKeys int, keyBytes []byte) (uint32, error) {
 	if numKeys < 1 {
-		return 0, fmt.Errorf("empty branch page")
+		return 0, fmt.Errorf("%w: empty branch page", ErrCorrupt)
 	}
 
 	var childPage uint32
 	for i := 0; i < numKeys; i++ {
-		nodeOffset := binary.LittleEndian.Uint16(pageData[12+i*2:])
-		if int(nodeOffset) < 12 || int(nodeOffset)+8 > pageSize {
-			return 0, fmt.Errorf("branch node %d offset %d out of range", i, nodeOffset)
+		nodeData, nodeKey, err := node(pageData, i)
+		if err != nil {
+			return 0, err
 		}
-		nodeData := pageData[nodeOffset:]
-
+		if i > 0 && bytes.Compare(nodeKey, keyBytes) > 0 {
+			break
+		}
 		// Branch node: pgno (4 bytes) + flags (2 bytes) + ksize (2 bytes) + key
-		pgno := binary.LittleEndian.Uint32(nodeData[0:4])
-		if i > 0 {
-			keySize := int(binary.LittleEndian.Uint16(nodeData[6:8]))
-			if 8+keySize > len(nodeData) {
-				return 0, fmt.Errorf("branch node %d key overruns page", i)
-			}
-			if bytes.Compare(nodeData[8:8+keySize], keyBytes) > 0 {
-				break
-			}
-		}
-		childPage = pgno
+		childPage = binary.LittleEndian.Uint32(nodeData[0:4])
 	}
 
 	return childPage, nil
