@@ -29,6 +29,12 @@ func TestGetFixture(t *testing.T) {
 		want[fmt.Sprintf("key-%04d", i)] = fmt.Sprintf("value-%04d-padding-padding-padding", i)
 	}
 
+	big := make([]byte, 10000)
+	for i := range big {
+		big[i] = byte('a' + i%26)
+	}
+	want["big-value"] = string(big)
+
 	for k, v := range want {
 		got, err := db.Get(k)
 		if err != nil {
@@ -36,7 +42,7 @@ func TestGetFixture(t *testing.T) {
 			continue
 		}
 		if string(got) != v {
-			t.Errorf("Get(%q) = %q, want %q", k, got, v)
+			t.Errorf("Get(%q) = %.40q, want %.40q", k, got, v)
 		}
 	}
 
@@ -63,6 +69,17 @@ func TestGetCorrupt(t *testing.T) {
 	// "artifact-name" is the lowest key, so it lives under branch node 0.
 	firstLeaf := func(d []byte) int {
 		return int(binary.LittleEndian.Uint32(d[root+ptr(d, root, 0):])) * pageSize
+	}
+
+	bigPage := func(d []byte) int {
+		for p := 2; p < len(d)/pageSize; p++ {
+			o := p * pageSize
+			if binary.LittleEndian.Uint32(d[o:]) == uint32(p) && binary.LittleEndian.Uint16(d[o+6:])&pOverflow != 0 {
+				return o
+			}
+		}
+		t.Fatal("fixture has no overflow page")
+		return 0
 	}
 
 	tests := map[string]func([]byte) []byte{
@@ -95,6 +112,10 @@ func TestGetCorrupt(t *testing.T) {
 			binary.LittleEndian.PutUint16(d[leaf+ptr(d, leaf, 0)+2:], 0xffff)
 			return d
 		},
+		"overflow run shorter than value": func(d []byte) []byte {
+			binary.LittleEndian.PutUint32(d[bigPage(d)+8:], 1)
+			return d
+		},
 		"file truncated inside root": func(d []byte) []byte {
 			return d[:root+100]
 		},
@@ -107,8 +128,12 @@ func TestGetCorrupt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.Get("artifact-name"); !errors.Is(err, ErrCorrupt) {
-				t.Errorf("Get = %v, want ErrCorrupt", err)
+			key := "artifact-name"
+			if name == "overflow run shorter than value" {
+				key = "big-value"
+			}
+			if _, err := db.Get(key); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("Get(%q) = %v, want ErrCorrupt", key, err)
 			}
 		})
 	}

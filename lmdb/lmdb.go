@@ -23,6 +23,7 @@ const (
 	pLeaf          = 0x02
 	pOverflow      = 0x04
 	pMeta          = 0x08
+	fBigData       = 0x01 // node value lives on overflow pages
 	lmdbMagic      = 0xBEEFC0DE
 	invalidPage    = 0xFFFFFFFF // md_root of an empty database
 	maxDepth       = 32         // LMDB's own cursor stack limit
@@ -218,22 +219,55 @@ func (db *DB) searchLeafPage(pageData []byte, numKeys int, keyBytes []byte) ([]b
 		// - mn_ksize: 2 bytes
 		// - key: ksize bytes
 		// - data: ((mn_hi << 16) | mn_lo) bytes
-		dataSize := int(binary.LittleEndian.Uint16(nodeData[0:2])) | int(binary.LittleEndian.Uint16(nodeData[2:4]))<<16
+		dataSize := uint64(binary.LittleEndian.Uint16(nodeData[0:2])) | uint64(binary.LittleEndian.Uint16(nodeData[2:4]))<<16
 		nodeFlags := binary.LittleEndian.Uint16(nodeData[4:6])
-		if nodeFlags != 0 {
+		dataStart := nodeHeaderSize + len(nodeKey)
+		switch nodeFlags {
+		case 0:
+		case fBigData:
+			if dataStart+4 > len(nodeData) {
+				return nil, fmt.Errorf("%w: node %d overflow page number overruns page", ErrCorrupt, i)
+			}
+			return db.readOverflow(binary.LittleEndian.Uint32(nodeData[dataStart:]), dataSize)
+		default:
 			return nil, fmt.Errorf("%w: node flags 0x%x", ErrUnsupported, nodeFlags)
 		}
 
-		dataStart := nodeHeaderSize + len(nodeKey)
-		if dataStart+dataSize > len(nodeData) {
+		if uint64(dataStart)+dataSize > uint64(len(nodeData)) {
 			return nil, fmt.Errorf("%w: node %d data overruns page", ErrCorrupt, i)
 		}
 		value := make([]byte, dataSize)
-		copy(value, nodeData[dataStart:dataStart+dataSize])
+		copy(value, nodeData[dataStart:])
 		return value, nil
 	}
 
 	return nil, ErrNotFound
+}
+
+// readOverflow returns a value stored on a run of overflow pages. The first
+// page carries the header, with the run length in place of pb_lower/pb_upper,
+// and the value continues contiguously across the following pages.
+func (db *DB) readOverflow(pageNum uint32, dataSize uint64) ([]byte, error) {
+	offset := uint64(pageNum) * pageSize
+	if pageNum < 2 || offset+pageSize > uint64(len(db.data)) {
+		return nil, fmt.Errorf("%w: overflow page %d out of range", ErrCorrupt, pageNum)
+	}
+	header := db.data[offset:]
+	if got := binary.LittleEndian.Uint32(header[0:4]); got != pageNum {
+		return nil, fmt.Errorf("%w: overflow page %d header claims page %d", ErrCorrupt, pageNum, got)
+	}
+	if flags := binary.LittleEndian.Uint16(header[6:8]); flags&pOverflow == 0 {
+		return nil, fmt.Errorf("%w: page %d is not an overflow page (flags 0x%x)", ErrCorrupt, pageNum, flags)
+	}
+	pages := uint64(binary.LittleEndian.Uint32(header[8:12]))
+	end := offset + pageHeaderSize + dataSize
+	if end > offset+pages*pageSize || end > uint64(len(db.data)) {
+		return nil, fmt.Errorf("%w: overflow value at page %d overruns its pages", ErrCorrupt, pageNum)
+	}
+
+	value := make([]byte, dataSize)
+	copy(value, db.data[offset+pageHeaderSize:end])
+	return value, nil
 }
 
 // searchBranchPage returns the child of the last node whose key is <= keyBytes.
