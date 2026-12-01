@@ -185,41 +185,34 @@ func (db *DB) searchLeafPage(pageData []byte, lower uint16, keyBytes []byte) ([]
 	return nil, fmt.Errorf("key not found")
 }
 
+// searchBranchPage returns the child of the last node whose key is <= keyBytes.
+// Node 0 has an implicit lowest key and is never compared.
 func (db *DB) searchBranchPage(pageData []byte, lower uint16, keyBytes []byte) (uint32, error) {
 	numKeys := (int(lower) - 12) / 2
-	var childPage uint32
-
-	for i := 0; i < numKeys; i++ {
-		nodeOffset := binary.LittleEndian.Uint16(pageData[12+i*2:])
-
-		if int(nodeOffset) >= pageSize || int(nodeOffset) < 12 {
-			continue
-		}
-
-		nodeData := pageData[nodeOffset:]
-		if len(nodeData) < 8 {
-			continue
-		}
-
-		// Branch node: pgno (4 bytes) + padding (2 bytes) + ksize (2 bytes) + key
-		pgno := binary.LittleEndian.Uint32(nodeData[0:4])
-		keySize := binary.LittleEndian.Uint16(nodeData[6:8])
-
-		if len(nodeData) < 8+int(keySize) {
-			continue
-		}
-
-		nodeKey := nodeData[8 : 8+keySize]
-
-		if bytes.Compare(keyBytes, nodeKey) <= 0 {
-			return pgno, nil
-		}
-
-		childPage = pgno
+	if numKeys < 1 {
+		return 0, fmt.Errorf("empty branch page")
 	}
 
-	if childPage == 0 {
-		return 0, fmt.Errorf("could not find child page in branch")
+	var childPage uint32
+	for i := 0; i < numKeys; i++ {
+		nodeOffset := binary.LittleEndian.Uint16(pageData[12+i*2:])
+		if int(nodeOffset) < 12 || int(nodeOffset)+8 > pageSize {
+			return 0, fmt.Errorf("branch node %d offset %d out of range", i, nodeOffset)
+		}
+		nodeData := pageData[nodeOffset:]
+
+		// Branch node: pgno (4 bytes) + flags (2 bytes) + ksize (2 bytes) + key
+		pgno := binary.LittleEndian.Uint32(nodeData[0:4])
+		if i > 0 {
+			keySize := int(binary.LittleEndian.Uint16(nodeData[6:8]))
+			if 8+keySize > len(nodeData) {
+				return 0, fmt.Errorf("branch node %d key overruns page", i)
+			}
+			if bytes.Compare(nodeData[8:8+keySize], keyBytes) > 0 {
+				break
+			}
+		}
+		childPage = pgno
 	}
 
 	return childPage, nil
