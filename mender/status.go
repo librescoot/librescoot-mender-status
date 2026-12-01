@@ -6,6 +6,7 @@ package mender
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/librescoot/librescoot-mender-status/lmdb"
@@ -44,7 +45,7 @@ type Status struct {
 
 // Known update states
 const (
-	StateBeforeArtifactCommitEnter = "Before_ArtifactCommit_Enter"
+	StateBeforeArtifactCommitEnter  = "Before_ArtifactCommit_Enter"
 	StateInStateArtifactCommitEnter = "InState_ArtifactCommit_Enter"
 	StateArtifactCommitLeave        = "ArtifactCommit_Leave"
 	StateBeforeArtifactCommitLeave  = "Before_ArtifactCommit_Leave"
@@ -91,19 +92,25 @@ func NewReaderDefault() (*Reader, error) {
 func (r *Reader) ReadStatus() (*Status, error) {
 	status := &Status{}
 
-	// Get committed artifact
-	if data, err := r.db.Get("artifact-name"); err == nil {
+	data, err := r.db.Get("artifact-name")
+	switch {
+	case err == nil:
 		status.CommittedArtifact = string(data)
+	case !errors.Is(err, lmdb.ErrNotFound):
+		return nil, fmt.Errorf("failed to read artifact-name: %w", err)
 	}
 
-	// Check for update in progress
-	if data, err := r.db.Get("standalone-state"); err == nil {
+	data, err = r.db.Get("standalone-state")
+	switch {
+	case err == nil:
 		var state StandaloneState
 		if err := json.Unmarshal(data, &state); err != nil {
 			return nil, fmt.Errorf("failed to parse standalone-state: %w", err)
 		}
 		status.UpdateInProgress = true
 		status.State = &state
+	case !errors.Is(err, lmdb.ErrNotFound):
+		return nil, fmt.Errorf("failed to read standalone-state: %w", err)
 	}
 
 	// Get provides
@@ -130,8 +137,11 @@ func (r *Reader) GetArtifactName() (string, error) {
 // Returns nil if no update is in progress.
 func (r *Reader) GetStandaloneState() (*StandaloneState, error) {
 	data, err := r.db.Get("standalone-state")
+	if errors.Is(err, lmdb.ErrNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil, nil // No update in progress
+		return nil, err
 	}
 
 	var state StandaloneState
